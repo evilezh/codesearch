@@ -1,0 +1,16 @@
+pub mod chunker;
+pub mod config;
+pub mod constants;
+pub mod core;
+pub mod embedder;
+pub mod indexer;
+pub mod logs;
+pub mod metrics;
+pub mod mcp;
+pub mod metadata;
+pub mod reranker;
+pub mod tray;
+pub mod ui;
+pub mod vectorstore;
+pub mod utils;
+pub mod watcher;

@@ -1,0 +1,18 @@
+# Third-Party Licenses
+
+This document lists third-party dependencies and their licenses.
+
+{{#each licenses}}
+## {{name}}
+
+{{#each used_by}}
+- {{crate.name}} {{crate.version}}
+{{/each}}
+
+{{#if license.text}}
+```
+{{license.text}}
+```
+{{/if}}
+
+{{/each}}
