@@ -1,5 +1,5 @@
 use crate::core::ProjectConfig;
-use crate::indexer::Indexer;
+use crate::mcp::IndexQueue;
 use anyhow::Context;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::time::{Duration, Instant};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 const WATCH_DEBOUNCE_MS: u64 = 500;
 const WATCH_IDLE_MS: u64 = 3_600_000;
@@ -45,7 +45,7 @@ impl WatchManager {
         &mut self,
         project: ProjectConfig,
         enabled: bool,
-        indexer: Arc<Indexer>,
+        index_queue: Arc<IndexQueue>,
     ) -> anyhow::Result<()> {
         if enabled {
             if self.watchers.contains_key(&project.name) {
@@ -59,7 +59,7 @@ impl WatchManager {
             );
             let (tx, mut rx) = mpsc::unbounded_channel();
             let project_clone = project.clone();
-            let indexer_clone = indexer.clone();
+            let index_queue = index_queue.clone();
 
             let mut watcher = notify::recommended_watcher(move |res| {
                 let _ = tx.send(res);
@@ -97,26 +97,14 @@ impl WatchManager {
                                         "watch indexing project={} reason=ignore-config-change",
                                         project_clone.name
                                     );
-                                    if let Err(err) = indexer_clone.index_project(&project_clone).await {
-                                        warn!(
-                                            "watch reindex failed project={} err={}",
-                                            project_clone.name,
-                                            err
-                                        );
-                                    }
+                                    index_queue.enqueue_project(project_clone.clone());
                                 } else {
                                     debug!(
                                         "watch indexing project={} paths={}",
                                         project_clone.name,
                                         paths.len()
                                     );
-                                    if let Err(err) = indexer_clone.index_paths(&project_clone, &paths).await {
-                                        warn!(
-                                            "watch indexing failed project={} err={}",
-                                            project_clone.name,
-                                            err
-                                        );
-                                    }
+                                    index_queue.enqueue_paths(project_clone.clone(), paths);
                                 }
                             }
                             debounce.as_mut().reset(Instant::now() + Duration::from_millis(WATCH_IDLE_MS));

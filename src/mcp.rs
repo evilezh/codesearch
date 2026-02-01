@@ -1,6 +1,6 @@
-use crate::config::ConfigStore;
+use crate::config::{persist_snapshot, ConfigStore};
 use crate::core::{ApiKeyOverrides, EmbedderProfile, ProjectConfig, ProviderConfig as CoreProviderConfig, RerankerProfile, SearchFilters};
-use crate::indexer::Indexer;
+use crate::indexer::{IndexCancelled, Indexer};
 use crate::metadata::MetadataStore;
 use crate::ui;
 use crate::watcher::WatchManager;
@@ -70,12 +70,12 @@ impl JobManager {
         }
     }
 
-    pub fn start(&self, kind: &str, project: Option<String>, projects: Vec<String>) -> JobInfo {
+    pub fn start_queued(&self, kind: &str, project: Option<String>, projects: Vec<String>) -> JobInfo {
         let id = Uuid::new_v4().to_string();
         let job = JobInfo {
             id: id.clone(),
             kind: kind.to_string(),
-            status: "running".to_string(),
+            status: "queued".to_string(),
             project,
             projects,
             started_at: now_iso(),
@@ -84,6 +84,14 @@ impl JobManager {
         };
         self.jobs.lock().unwrap().insert(id, job.clone());
         job
+    }
+
+    pub fn mark_running(&self, id: &str) {
+        if let Some(job) = self.jobs.lock().unwrap().get_mut(id) {
+            if job.status == "queued" {
+                job.status = "running".to_string();
+            }
+        }
     }
 
     pub fn finish_ok(&self, id: &str) {
@@ -101,6 +109,28 @@ impl JobManager {
         }
     }
 
+    pub fn finish_cancelled(&self, id: &str) {
+        if let Some(job) = self.jobs.lock().unwrap().get_mut(id) {
+            job.status = "cancelled".to_string();
+            job.finished_at = Some(now_iso());
+        }
+    }
+
+    pub fn cancel(&self, id: &str) {
+        if let Some(job) = self.jobs.lock().unwrap().get_mut(id) {
+            match job.status.as_str() {
+                "queued" => {
+                    job.status = "cancelled".to_string();
+                    job.finished_at = Some(now_iso());
+                }
+                "running" => {
+                    job.status = "cancelling".to_string();
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub fn get(&self, id: &str) -> Option<JobInfo> {
         self.jobs.lock().unwrap().get(id).cloned()
     }
@@ -113,19 +143,29 @@ impl JobManager {
 }
 
 enum IndexJob {
-    All { job_id: String },
-    Project { job_id: String, project: ProjectConfig },
+    All { job_id: String, token: CancellationToken },
+    Project { job_id: String, project: ProjectConfig, token: CancellationToken },
+    Paths {
+        job_id: String,
+        project: ProjectConfig,
+        paths: Vec<PathBuf>,
+        token: CancellationToken,
+    },
 }
 
 pub struct IndexQueue {
     sender: mpsc::Sender<IndexJob>,
     jobs: Arc<JobManager>,
+    tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
 }
 
 impl IndexQueue {
     pub fn new(indexer: Arc<Indexer>, jobs: Arc<JobManager>) -> Self {
         let (tx, rx) = mpsc::channel::<IndexJob>();
         let jobs_clone = jobs.clone();
+        let tokens: Arc<Mutex<HashMap<String, CancellationToken>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let tokens_clone = tokens.clone();
         thread::spawn(move || {
             let runtime = match tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -140,53 +180,159 @@ impl IndexQueue {
 
             for job in rx {
                 match job {
-                    IndexJob::All { job_id } => {
-                        let result = runtime.block_on(async { indexer.index_all().await });
+                    IndexJob::All { job_id, token } => {
+                        if token.is_cancelled() {
+                            jobs_clone.finish_cancelled(&job_id);
+                            tokens_clone.lock().unwrap().remove(&job_id);
+                            continue;
+                        }
+                        jobs_clone.mark_running(&job_id);
+                        let result = runtime.block_on(async { indexer.index_all_with_cancel(token.clone()).await });
                         match result {
                             Ok(()) => jobs_clone.finish_ok(&job_id),
                             Err(err) => {
-                                error!("index_all failed err={}", err);
-                                jobs_clone.finish_err(&job_id, err.to_string());
+                                if err.downcast_ref::<IndexCancelled>().is_some() {
+                                    jobs_clone.finish_cancelled(&job_id);
+                                } else {
+                                    error!("index_all failed err={}", err);
+                                    jobs_clone.finish_err(&job_id, err.to_string());
+                                }
                             }
                         }
+                        tokens_clone.lock().unwrap().remove(&job_id);
                     }
-                    IndexJob::Project { job_id, project } => {
-                        let result = runtime.block_on(async { indexer.index_project(&project).await });
+                    IndexJob::Project { job_id, project, token } => {
+                        if token.is_cancelled() {
+                            jobs_clone.finish_cancelled(&job_id);
+                            tokens_clone.lock().unwrap().remove(&job_id);
+                            continue;
+                        }
+                        jobs_clone.mark_running(&job_id);
+                        let result = runtime.block_on(async {
+                            indexer.index_project_with_cancel(&project, token.clone()).await
+                        });
                         match result {
                             Ok(()) => jobs_clone.finish_ok(&job_id),
                             Err(err) => {
-                                error!("index_project failed project={} err={}", project.name, err);
-                                jobs_clone.finish_err(&job_id, err.to_string());
+                                if err.downcast_ref::<IndexCancelled>().is_some() {
+                                    jobs_clone.finish_cancelled(&job_id);
+                                } else {
+                                    error!("index_project failed project={} err={}", project.name, err);
+                                    jobs_clone.finish_err(&job_id, err.to_string());
+                                }
                             }
                         }
+                        tokens_clone.lock().unwrap().remove(&job_id);
+                    }
+                    IndexJob::Paths { job_id, project, paths, token } => {
+                        if token.is_cancelled() {
+                            jobs_clone.finish_cancelled(&job_id);
+                            tokens_clone.lock().unwrap().remove(&job_id);
+                            continue;
+                        }
+                        jobs_clone.mark_running(&job_id);
+                        let result = runtime.block_on(async {
+                            indexer.index_paths_with_cancel(&project, &paths, token.clone()).await
+                        });
+                        match result {
+                            Ok(()) => jobs_clone.finish_ok(&job_id),
+                            Err(err) => {
+                                if err.downcast_ref::<IndexCancelled>().is_some() {
+                                    jobs_clone.finish_cancelled(&job_id);
+                                } else {
+                                    error!("index_paths failed project={} err={}", project.name, err);
+                                    jobs_clone.finish_err(&job_id, err.to_string());
+                                }
+                            }
+                        }
+                        tokens_clone.lock().unwrap().remove(&job_id);
                     }
                 }
             }
         });
 
-        Self { sender: tx, jobs }
+        Self { sender: tx, jobs, tokens }
     }
 
     pub fn enqueue_all(&self, project_names: Vec<String>) -> JobInfo {
-        let job = self.jobs.start("index_all", None, project_names);
+        let job = self.jobs.start_queued("index_all", None, project_names);
         let job_id = job.id.clone();
-        if self.sender.send(IndexJob::All { job_id: job_id.clone() }).is_err() {
+        let token = CancellationToken::new();
+        self.tokens.lock().unwrap().insert(job_id.clone(), token.clone());
+        if self.sender.send(IndexJob::All { job_id: job_id.clone(), token }).is_err() {
             self.jobs.finish_err(&job_id, "index queue unavailable".to_string());
+            self.tokens.lock().unwrap().remove(&job_id);
         }
         job
     }
 
     pub fn enqueue_project(&self, project: ProjectConfig) -> JobInfo {
-        let job = self.jobs.start("index_project", Some(project.name.clone()), Vec::new());
+        let job = self.jobs.start_queued("index_project", Some(project.name.clone()), Vec::new());
         let job_id = job.id.clone();
+        let token = CancellationToken::new();
+        self.tokens.lock().unwrap().insert(job_id.clone(), token.clone());
         if self
             .sender
-            .send(IndexJob::Project { job_id: job_id.clone(), project })
+            .send(IndexJob::Project { job_id: job_id.clone(), project, token })
             .is_err()
         {
             self.jobs.finish_err(&job_id, "index queue unavailable".to_string());
+            self.tokens.lock().unwrap().remove(&job_id);
         }
         job
+    }
+
+    pub fn enqueue_paths(&self, project: ProjectConfig, paths: Vec<PathBuf>) -> JobInfo {
+        let job = self.jobs.start_queued("index_paths", Some(project.name.clone()), Vec::new());
+        let job_id = job.id.clone();
+        let token = CancellationToken::new();
+        self.tokens.lock().unwrap().insert(job_id.clone(), token.clone());
+        if self
+            .sender
+            .send(IndexJob::Paths {
+                job_id: job_id.clone(),
+                project,
+                paths,
+                token,
+            })
+            .is_err()
+        {
+            self.jobs.finish_err(&job_id, "index queue unavailable".to_string());
+            self.tokens.lock().unwrap().remove(&job_id);
+        }
+        job
+    }
+
+    pub fn cancel(&self, job_id: &str) -> bool {
+        if let Some(token) = self.tokens.lock().unwrap().get(job_id) {
+            token.cancel();
+        } else {
+            return false;
+        }
+        self.jobs.cancel(job_id);
+        true
+    }
+
+    pub fn cancel_by_project(&self, project: &str) -> usize {
+        let jobs = self.jobs.list();
+        let mut cancelled = 0usize;
+        for job in jobs {
+            if job.project.as_deref() == Some(project) {
+                if self.cancel(&job.id) {
+                    cancelled = cancelled.saturating_add(1);
+                }
+                continue;
+            }
+            if job.kind == "index_all" {
+                continue;
+            }
+            if job.projects.iter().any(|name| name == project) {
+                if self.cancel(&job.id) {
+                    cancelled = cancelled.saturating_add(1);
+                }
+            }
+        }
+        cancelled
     }
 }
 
@@ -1344,19 +1490,20 @@ impl CodesearchServer {
             embedder: args.embedder.clone().or(Some(default_embedder)),
         };
 
-        {
+        let snapshot = {
             let mut config = self.state.config.lock().unwrap();
             config.upsert_project(project.clone());
-            if let Err(err) = config.save() {
-                return Ok(CallToolResult::error(vec![Content::text(format!(
-                    "failed to save config: {err}"
-                ))]));
-            }
+            config.persist_snapshot()
+        };
+        if let Err(err) = persist_snapshot(snapshot).await {
+            return Ok(CallToolResult::error(vec![Content::text(format!(
+                "failed to save config: {err}"
+            ))]));
         }
 
         if watch {
             let mut watchers = self.state.watchers.lock().unwrap();
-            if let Err(err) = watchers.set_watch(project.clone(), true, self.state.indexer.clone()) {
+            if let Err(err) = watchers.set_watch(project.clone(), true, self.state.index_queue.clone()) {
                 return Ok(CallToolResult::error(vec![Content::text(format!(
                     "watch failed: {err}"
                 ))]));
@@ -1383,7 +1530,7 @@ impl CodesearchServer {
             None => return Ok(CallToolResult::error(vec![Content::text("name is required for remove")])),
         };
 
-        {
+        let snapshot = {
             let mut config = self.state.config.lock().unwrap();
             if !config.remove_project(&name) {
                 return Ok(CallToolResult::error(vec![Content::text(format!(
@@ -1391,11 +1538,13 @@ impl CodesearchServer {
                     name
                 ))]));
             }
-            if let Err(err) = config.save() {
-                return Ok(CallToolResult::error(vec![Content::text(format!(
-                    "failed to save config: {err}"
-                ))]));
-            }
+            config.persist_snapshot()
+        };
+        self.state.index_queue.cancel_by_project(&name);
+        if let Err(err) = persist_snapshot(snapshot).await {
+            return Ok(CallToolResult::error(vec![Content::text(format!(
+                "failed to save config: {err}"
+            ))]));
         }
 
         if let Err(err) = self.state.indexer.delete_project(&name).await {
@@ -1475,18 +1624,19 @@ impl CodesearchServer {
             }
         };
 
-        {
+        let snapshot = {
             let mut config = self.state.config.lock().unwrap();
             config.set_project_watch(&name, enabled);
-            if let Err(err) = config.save() {
-                return Ok(CallToolResult::error(vec![Content::text(format!(
-                    "failed to save config: {err}"
-                ))]));
-            }
+            config.persist_snapshot()
+        };
+        if let Err(err) = persist_snapshot(snapshot).await {
+            return Ok(CallToolResult::error(vec![Content::text(format!(
+                "failed to save config: {err}"
+            ))]));
         }
 
         let mut watchers = self.state.watchers.lock().unwrap();
-        if let Err(err) = watchers.set_watch(project, enabled, self.state.indexer.clone()) {
+        if let Err(err) = watchers.set_watch(project, enabled, self.state.index_queue.clone()) {
             return Ok(CallToolResult::error(vec![Content::text(format!(
                 "watch update failed: {err}"
             ))]));
@@ -1953,7 +2103,7 @@ impl CodesearchServer {
             )]));
         }
 
-        {
+        let snapshot = {
             let mut config = self.state.config.lock().unwrap();
             let chunker = &mut config.config_mut().chunker;
             if let Some(max_tokens) = args.max_tokens {
@@ -1965,11 +2115,12 @@ impl CodesearchServer {
             if let Some(max_bytes) = args.max_file_bytes {
                 chunker.max_file_bytes = Some(max_bytes);
             }
-            if let Err(err) = config.save() {
-                return Ok(CallToolResult::error(vec![Content::text(format!(
-                    "failed to save config: {err}"
-                ))]));
-            }
+            config.persist_snapshot()
+        };
+        if let Err(err) = persist_snapshot(snapshot).await {
+            return Ok(CallToolResult::error(vec![Content::text(format!(
+                "failed to save config: {err}"
+            ))]));
         }
 
         Ok(CallToolResult::success(vec![Content::text(format!(

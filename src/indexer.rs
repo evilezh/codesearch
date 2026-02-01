@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tiktoken_rs::{cl100k_base, get_bpe_from_model};
 use tracing::{debug, info};
+use tokio_util::sync::CancellationToken;
 
 const DEFAULT_EMBED_BATCH_SIZE: usize = 64;
 const DEFAULT_EMBED_CONCURRENCY: usize = 2;
@@ -139,6 +140,17 @@ pub struct Indexer {
     progress: Arc<Mutex<HashMap<String, ProgressState>>>,
 }
 
+#[derive(Debug)]
+pub struct IndexCancelled;
+
+impl std::fmt::Display for IndexCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "indexing cancelled")
+    }
+}
+
+impl std::error::Error for IndexCancelled {}
+
 #[derive(Clone, Default)]
 pub struct ProjectFilter {
     include: Option<HashSet<String>>,
@@ -172,6 +184,13 @@ impl ProjectFilter {
             .filter(|project| self.allows(&project.name))
             .collect()
     }
+}
+
+fn check_cancel(token: &CancellationToken) -> anyhow::Result<()> {
+    if token.is_cancelled() {
+        return Err(IndexCancelled.into());
+    }
+    Ok(())
 }
 
 impl Indexer {
@@ -216,10 +235,28 @@ impl Indexer {
         ))
     }
 
+    fn project_exists(&self, name: &str) -> bool {
+        if !self.project_filter.allows(name) {
+            return false;
+        }
+        let config = self.config.lock().unwrap();
+        config.config().projects.iter().any(|project| project.name == name)
+    }
+
     pub async fn index_all(&self) -> anyhow::Result<()> {
+        self.index_all_with_cancel(CancellationToken::new()).await
+    }
+
+    pub async fn index_all_with_cancel(&self, token: CancellationToken) -> anyhow::Result<()> {
         let projects = self.list_projects()?;
         for project in projects {
-            self.index_project(&project).await?;
+            check_cancel(&token)?;
+            if let Err(err) = self.index_project_with_cancel(&project, token.clone()).await {
+                if err.downcast_ref::<IndexCancelled>().is_some() && !token.is_cancelled() {
+                    continue;
+                }
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -296,14 +333,16 @@ impl Indexer {
         pending_chunks: &mut Vec<Chunk>,
         pending_files: &mut HashMap<String, PendingFileState>,
         settings: &EmbedBatchSettings,
+        token: &CancellationToken,
     ) -> anyhow::Result<()> {
         if pending_chunks.is_empty() {
             return Ok(());
         }
 
+        check_cancel(token)?;
         self.set_progress_step(&project.name, "embed");
         let embeddings = self
-            .embed_chunks_batched(embedder.clone(), pending_chunks, settings)
+            .embed_chunks_batched(embedder.clone(), pending_chunks, settings, token)
             .await?;
 
         let mut points = Vec::with_capacity(pending_chunks.len());
@@ -346,6 +385,7 @@ impl Indexer {
         }
 
         self.set_progress_step(&project.name, "upsert");
+        check_cancel(token)?;
         self.vector_store.upsert(points).await?;
         self.set_progress_step(&project.name, "metadata");
 
@@ -361,6 +401,18 @@ impl Indexer {
     }
 
     pub async fn index_project(&self, project: &ProjectConfig) -> anyhow::Result<()> {
+        self.index_project_with_cancel(project, CancellationToken::new()).await
+    }
+
+    pub async fn index_project_with_cancel(
+        &self,
+        project: &ProjectConfig,
+        token: CancellationToken,
+    ) -> anyhow::Result<()> {
+        check_cancel(&token)?;
+        if !self.project_exists(&project.name) {
+            return Err(IndexCancelled.into());
+        }
         let _guard = self.start_indexing(&project.name);
         self.ensure_ready().await?;
         let root = &project.path;
@@ -410,7 +462,13 @@ impl Indexer {
             .filter_entry(|entry| !should_skip_entry(entry))
             .build();
 
+        let mut existence_check = 0usize;
         for entry in walker {
+            check_cancel(&token)?;
+            existence_check = existence_check.saturating_add(1);
+            if existence_check % 128 == 0 && !self.project_exists(&project.name) {
+                return Err(IndexCancelled.into());
+            }
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(_) => continue,
@@ -486,6 +544,7 @@ impl Indexer {
                                     &mut pending_chunks,
                                     &mut pending_files,
                                     &settings,
+                                    &token,
                                 )
                                 .await?;
                                 pending_tokens = 0;
@@ -501,6 +560,7 @@ impl Indexer {
                                 &mut pending_chunks,
                                 &mut pending_files,
                                 &settings,
+                                &token,
                             )
                             .await?;
                             pending_tokens = 0;
@@ -519,10 +579,12 @@ impl Indexer {
             &mut pending_chunks,
             &mut pending_files,
             &settings,
+            &token,
         )
         .await?;
 
         self.set_progress_phase(&project.name, "reconcile");
+        check_cancel(&token)?;
         self.reconcile_removed(&project.name, &current_paths).await?;
         self.set_progress_phase(&project.name, "complete");
         let timestamp = now_iso();
@@ -539,8 +601,21 @@ impl Indexer {
     }
 
     pub async fn index_paths(&self, project: &ProjectConfig, paths: &[PathBuf]) -> anyhow::Result<()> {
+        self.index_paths_with_cancel(project, paths, CancellationToken::new()).await
+    }
+
+    pub async fn index_paths_with_cancel(
+        &self,
+        project: &ProjectConfig,
+        paths: &[PathBuf],
+        token: CancellationToken,
+    ) -> anyhow::Result<()> {
         if paths.is_empty() {
             return Ok(());
+        }
+        check_cancel(&token)?;
+        if !self.project_exists(&project.name) {
+            return Err(IndexCancelled.into());
         }
         let _guard = self.start_indexing(&project.name);
         self.ensure_ready().await?;
@@ -586,6 +661,10 @@ impl Indexer {
         );
 
         for path in paths {
+            check_cancel(&token)?;
+            if !self.project_exists(&project.name) {
+                return Err(IndexCancelled.into());
+            }
             let relative_path = match relative_path_for(&root, path) {
                 Some(relative_path) => relative_path,
                 None => continue,
@@ -680,6 +759,7 @@ impl Indexer {
                                     &mut pending_chunks,
                                     &mut pending_files,
                                     &settings,
+                                    &token,
                                 )
                                 .await?;
                                 pending_tokens = 0;
@@ -695,6 +775,7 @@ impl Indexer {
                                 &mut pending_chunks,
                                 &mut pending_files,
                                 &settings,
+                                &token,
                             )
                             .await?;
                             pending_tokens = 0;
@@ -714,6 +795,7 @@ impl Indexer {
             &mut pending_chunks,
             &mut pending_files,
             &settings,
+            &token,
         )
         .await?;
 
@@ -1079,11 +1161,13 @@ impl Indexer {
         embedder: Arc<dyn crate::core::Embedder>,
         chunks: &[Chunk],
         settings: &EmbedBatchSettings,
+        token: &CancellationToken,
     ) -> anyhow::Result<Vec<Vec<f32>>> {
         if chunks.is_empty() {
             return Ok(Vec::new());
         }
 
+        check_cancel(token)?;
         let batches = self.build_embed_batches(chunks, settings)?;
 
         let total_batches = batches.len();
@@ -1091,7 +1175,9 @@ impl Indexer {
 
         let results = stream::iter(batches.into_iter().map(|(idx, texts)| {
             let embedder = Arc::clone(&embedder);
+            let token = token.clone();
             async move {
+                check_cancel(&token)?;
                 let embeddings = embedder.embed(&texts).await?;
                 if embeddings.len() != texts.len() {
                     return Err(anyhow::anyhow!("embedding count mismatch"));

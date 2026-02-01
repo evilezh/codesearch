@@ -225,7 +225,7 @@ fn start_configured_watchers(state: &McpState) -> anyhow::Result<()> {
     let mut watchers = state.watchers.lock().unwrap();
     for project in projects {
         if project.watch {
-            watchers.set_watch(project, true, state.indexer.clone())?;
+            watchers.set_watch(project, true, state.index_queue.clone())?;
         }
     }
     Ok(())

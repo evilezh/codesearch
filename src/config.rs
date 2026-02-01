@@ -37,6 +37,22 @@ pub struct ConfigStore {
     persist_projects: bool,
 }
 
+#[derive(Clone)]
+pub struct PersistSnapshot {
+    runtime: RuntimeSettings,
+    projects: Vec<ProjectConfig>,
+    client: Qdrant,
+    meta_collection: String,
+    persist_settings: bool,
+    persist_projects: bool,
+}
+
+#[derive(Clone)]
+pub struct QdrantSnapshot {
+    client: Qdrant,
+    meta_collection: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ResolvedRerankerProfile {
     pub name: String,
@@ -269,23 +285,8 @@ impl ConfigStore {
     }
 
     pub fn save_with(&self, persist_settings_flag: bool, persist_projects: bool) -> anyhow::Result<()> {
-        let runtime = self.config.runtime.clone();
-        let projects = self.config.projects.clone();
-        let client = self.client.clone();
-        let collection = self.meta_collection.clone();
-        let result = block_on(async move {
-            if persist_settings_flag || persist_projects {
-                ensure_meta_collection(&client, &collection).await?;
-                ensure_meta_indexes(&client, &collection).await?;
-            }
-            if persist_settings_flag {
-                persist_settings(&client, &collection, &runtime).await?;
-            }
-            if persist_projects {
-                sync_projects(&client, &collection, &projects).await?;
-            }
-            Ok::<_, anyhow::Error>(())
-        });
+        let snapshot = self.persist_snapshot_with(persist_settings_flag, persist_projects);
+        let result = block_on(persist_snapshot(snapshot));
         match result {
             Ok(Ok(())) => {}
             Ok(Err(err)) | Err(err) => {
@@ -334,19 +335,61 @@ impl ConfigStore {
     }
 
     pub fn refresh_from_qdrant(&mut self) -> anyhow::Result<usize> {
-        let client = self.client.clone();
-        let collection = self.meta_collection.clone();
-        let (runtime, projects) = block_on(async move {
-            ensure_meta_collection(&client, &collection).await?;
-            ensure_meta_indexes(&client, &collection).await?;
-            let runtime = load_settings(&client, &collection).await?;
-            let projects = load_projects(&client, &collection).await?;
-            Ok::<_, anyhow::Error>((runtime, projects))
-        })??;
+        let snapshot = self.qdrant_snapshot();
+        let (runtime, projects) = block_on(load_from_qdrant(snapshot))??;
         self.config.runtime = runtime;
         self.config.projects = projects;
         Ok(self.config.projects.len())
     }
+
+    pub fn persist_snapshot(&self) -> PersistSnapshot {
+        self.persist_snapshot_with(self.persist_settings, self.persist_projects)
+    }
+
+    pub fn persist_snapshot_with(&self, persist_settings: bool, persist_projects: bool) -> PersistSnapshot {
+        PersistSnapshot {
+            runtime: self.config.runtime.clone(),
+            projects: self.config.projects.clone(),
+            client: self.client.clone(),
+            meta_collection: self.meta_collection.clone(),
+            persist_settings,
+            persist_projects,
+        }
+    }
+
+    pub fn qdrant_snapshot(&self) -> QdrantSnapshot {
+        QdrantSnapshot {
+            client: self.client.clone(),
+            meta_collection: self.meta_collection.clone(),
+        }
+    }
+
+    pub fn apply_loaded(&mut self, runtime: RuntimeSettings, projects: Vec<ProjectConfig>) {
+        self.config.runtime = runtime;
+        self.config.projects = projects;
+    }
+}
+
+pub async fn persist_snapshot(snapshot: PersistSnapshot) -> anyhow::Result<()> {
+    if snapshot.persist_settings || snapshot.persist_projects {
+        ensure_meta_collection(&snapshot.client, &snapshot.meta_collection).await?;
+        ensure_meta_indexes(&snapshot.client, &snapshot.meta_collection).await?;
+    }
+    if snapshot.persist_settings {
+        persist_settings(&snapshot.client, &snapshot.meta_collection, &snapshot.runtime).await?;
+    }
+    if snapshot.persist_projects {
+        sync_projects(&snapshot.client, &snapshot.meta_collection, &snapshot.projects).await?;
+    }
+    Ok(())
+}
+
+pub async fn load_from_qdrant(snapshot: QdrantSnapshot) -> anyhow::Result<(RuntimeSettings, Vec<ProjectConfig>)> {
+    ensure_meta_collection(&snapshot.client, &snapshot.meta_collection).await?;
+    ensure_meta_indexes(&snapshot.client, &snapshot.meta_collection).await?;
+    let runtime = load_settings(&snapshot.client, &snapshot.meta_collection).await?;
+    let projects = load_projects(&snapshot.client, &snapshot.meta_collection).await?;
+    Ok((runtime, projects))
 }
 
 fn build_app_config(

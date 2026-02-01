@@ -1,3 +1,4 @@
+use crate::config::{load_from_qdrant, persist_snapshot};
 use crate::core::{AppConfig, ProjectConfig, SearchFilters};
 use crate::logs;
 use crate::metrics::SearchMetricsSnapshot;
@@ -321,16 +322,19 @@ async fn api_add_project(
         embedder: Some(embedder_name),
     };
 
-    {
+    let snapshot = {
         let mut config = state.config.lock().unwrap();
         config.upsert_project(project.clone());
-        config.save().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    }
+        config.persist_snapshot()
+    };
+    persist_snapshot(snapshot)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     if watch {
         let mut watchers = state.watchers.lock().unwrap();
         watchers
-            .set_watch(project.clone(), true, state.indexer.clone())
+            .set_watch(project.clone(), true, state.index_queue.clone())
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
 
@@ -343,13 +347,17 @@ async fn api_delete_project(
     State(state): State<Arc<McpState>>,
     Path(name): Path<String>,
 ) -> Result<StatusCode, StatusCode> {
-    {
+    let snapshot = {
         let mut config = state.config.lock().unwrap();
         if !config.remove_project(&name) {
             return Err(StatusCode::NOT_FOUND);
         }
-        config.save().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    }
+        config.persist_snapshot()
+    };
+    state.index_queue.cancel_by_project(&name);
+    persist_snapshot(snapshot)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     state
         .indexer
@@ -370,7 +378,7 @@ async fn api_set_project_embedder(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    let project = {
+    let (project, snapshot) = {
         let mut config = state.config.lock().unwrap();
         if !config
             .config()
@@ -389,11 +397,12 @@ async fn api_set_project_embedder(
             .ok_or(StatusCode::NOT_FOUND)?;
         project.embedder = Some(embedder.clone());
         let project = project.clone();
-        config
-            .save()
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        project
+        let snapshot = config.persist_snapshot();
+        (project, snapshot)
     };
+    persist_snapshot(snapshot)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let should_reindex = request.reindex.unwrap_or(true);
     if !should_reindex {
@@ -418,15 +427,18 @@ async fn api_watch_project(
         .find(|p| p.name == name)
         .ok_or(StatusCode::NOT_FOUND)?;
 
-    {
+    let snapshot = {
         let mut config = state.config.lock().unwrap();
         config.set_project_watch(&name, request.enabled);
-        config.save().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    }
+        config.persist_snapshot()
+    };
+    persist_snapshot(snapshot)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let mut watchers = state.watchers.lock().unwrap();
     watchers
-        .set_watch(project, request.enabled, state.indexer.clone())
+        .set_watch(project, request.enabled, state.index_queue.clone())
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     Ok(StatusCode::NO_CONTENT)
@@ -559,7 +571,7 @@ async fn api_set_chunker_settings(
         state.indexer.set_chunk_overlap_tokens(value);
     }
 
-    {
+    let snapshot = {
         let mut config = state.config.lock().unwrap();
         let chunker = &mut config.config_mut().chunker;
         if let Some(value) = request.max_tokens {
@@ -571,8 +583,11 @@ async fn api_set_chunker_settings(
         if let Some(value) = request.max_file_bytes {
             chunker.max_file_bytes = Some(value);
         }
-        config.save().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    }
+        config.persist_snapshot()
+    };
+    persist_snapshot(snapshot)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -602,7 +617,7 @@ async fn api_set_reranker_settings(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    {
+    let snapshot = {
         let mut config = state.config.lock().unwrap();
         let mut file_config = config.file_config();
         let rerankers = file_config.rerankers.clone();
@@ -648,8 +663,11 @@ async fn api_set_reranker_settings(
             .set_file_config(file_config)
             .map_err(|_| StatusCode::BAD_REQUEST)?;
         config.config_mut().runtime = crate::core::RuntimeSettings::default();
-        config.save().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    }
+        config.persist_snapshot()
+    };
+    persist_snapshot(snapshot)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -744,11 +762,15 @@ async fn api_test_qdrant(
 
     let mut loaded_projects = None;
     if request.connect.unwrap_or(false) {
-        let count = {
-            let mut config_store = state.config.lock().unwrap();
-            config_store.refresh_from_qdrant().ok()
+        let snapshot = {
+            let config_store = state.config.lock().unwrap();
+            config_store.qdrant_snapshot()
         };
-        loaded_projects = count;
+        if let Ok((runtime, projects)) = load_from_qdrant(snapshot).await {
+            loaded_projects = Some(projects.len());
+            let mut config_store = state.config.lock().unwrap();
+            config_store.apply_loaded(runtime, projects);
+        }
         refresh_watchers(&state)
             .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response())?;
         let _ = state.indexer.ensure_ready().await;
@@ -803,14 +825,17 @@ async fn api_set_config(
     State(state): State<Arc<McpState>>,
     Json(mut request): Json<crate::core::FileConfig>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let mut config = state.config.lock().unwrap();
-    let existing = config.file_config();
-    request.server = existing.server.clone();
-    if let Err(err) = config.set_file_config(request) {
-        return Err((StatusCode::BAD_REQUEST, err.to_string()));
-    }
-    config.config_mut().runtime = crate::core::RuntimeSettings::default();
-    if let Err(err) = config.save() {
+    let snapshot = {
+        let mut config = state.config.lock().unwrap();
+        let existing = config.file_config();
+        request.server = existing.server.clone();
+        if let Err(err) = config.set_file_config(request) {
+            return Err((StatusCode::BAD_REQUEST, err.to_string()));
+        }
+        config.config_mut().runtime = crate::core::RuntimeSettings::default();
+        config.persist_snapshot()
+    };
+    if let Err(err) = persist_snapshot(snapshot).await {
         return Err((StatusCode::INTERNAL_SERVER_ERROR, err.to_string()));
     }
     Ok(StatusCode::NO_CONTENT)
@@ -1147,7 +1172,7 @@ fn refresh_watchers(state: &Arc<McpState>) -> anyhow::Result<()> {
         }
     }
     for project in projects {
-        watchers.set_watch(project.clone(), project.watch, state.indexer.clone())?;
+        watchers.set_watch(project.clone(), project.watch, state.index_queue.clone())?;
     }
     Ok(())
 }

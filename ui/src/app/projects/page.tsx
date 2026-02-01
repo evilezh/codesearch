@@ -257,9 +257,11 @@ export default function ProjectsPage() {
                       variant={
                         job.status === 'failed'
                           ? 'danger'
-                          : job.status === 'running'
+                          : job.status === 'running' || job.status === 'queued'
                             ? 'info'
-                            : 'success'
+                            : job.status === 'cancelled' || job.status === 'cancelling'
+                              ? 'warn'
+                              : 'success'
                       }
                     >
                       {job.status}
